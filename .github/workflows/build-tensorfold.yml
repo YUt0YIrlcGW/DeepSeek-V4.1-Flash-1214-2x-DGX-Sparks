@@ -1,0 +1,106 @@
+name: Build TensorFold sm_121 ARM64
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'zig/**'
+      - 'scripts/config.sh'
+      - '.github/workflows/build-tensorfold.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost || true
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute upstream image metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ./scripts/config.sh
+          HASH=$(image_hash)
+          {
+            echo "HASH=$HASH"
+            echo "BASE_IMAGE=$BASE_IMAGE"
+            echo "TF_REPO=$TF_REPO"
+            echo "TF_REF=$TF_REF"
+            echo "ZIG_VERSION=$ZIG_VERSION"
+            echo "ZIG_SHA256=$ZIG_SHA256"
+            echo "ZIG_MIRRORS=$ZIG_MIRRORS"
+          } >> "$GITHUB_OUTPUT"
+          echo "Computed HASH=$HASH BASE_IMAGE=$BASE_IMAGE TF_REF=$TF_REF"
+
+      - name: Log in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push TensorFold sm_121 image
+        shell: bash
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          set -euo pipefail
+          HASH="${{ steps.meta.outputs.HASH }}"
+          ctx=$(mktemp -d)
+          trap 'rm -rf -- "$ctx"' EXIT
+          cp zig/Dockerfile "$ctx/Dockerfile"
+          mkdir -p "$ctx/patches-upstream"
+          cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
+          IMG_GHCR="ghcr.io/${{ github.repository_owner }}/tensorfold-dsv41:dsv41-mul1-tp2-${HASH}"
+          IMG_GHCR="${IMG_GHCR,,}"
+          docker build -t "$IMG_GHCR" -f "$ctx/Dockerfile" \
+            --build-arg BASE_IMAGE="${{ steps.meta.outputs.BASE_IMAGE }}" \
+            --build-arg TF_REPO="${{ steps.meta.outputs.TF_REPO }}" \
+            --build-arg TF_REF="${{ steps.meta.outputs.TF_REF }}" \
+            --build-arg ZIG_VERSION="${{ steps.meta.outputs.ZIG_VERSION }}" \
+            --build-arg ZIG_SHA256="${{ steps.meta.outputs.ZIG_SHA256 }}" \
+            --build-arg ZIG_MIRRORS="${{ steps.meta.outputs.ZIG_MIRRORS }}" \
+            --build-arg IMAGE_HASH="${HASH}" \
+            "$ctx"
+          docker push "$IMG_GHCR"
+          echo "IMG_GHCR=$IMG_GHCR" >> "$GITHUB_ENV"
+
+      - name: Export compiled artifacts and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          HASH="${{ steps.meta.outputs.HASH }}"
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          cid=$(docker create "$IMG_GHCR")
+          mkdir -p /tmp/export/opt /tmp/export/wheels
+          docker cp "$cid:/opt/tensorfold" /tmp/export/opt/tensorfold
+          docker rm "$cid"
+          docker run --rm -v /tmp/export:/out "${{ steps.meta.outputs.BASE_IMAGE }}" \
+            pip download --no-cache-dir -d /out/wheels av
+          tar -C /tmp/export -I 'zstd -19' -cf "/tmp/tensorfold-arm64-${HASH}.tar.zst" opt wheels
+          (cd /tmp && sha256sum "tensorfold-arm64-${HASH}.tar.zst" > "tensorfold-arm64-${HASH}.tar.zst.sha256")
+          ls -lh "/tmp/tensorfold-arm64-${HASH}.tar.zst"
+          if gh release view "build-${HASH}" >/dev/null 2>&1; then
+            gh release upload "build-${HASH}" --clobber \
+              "/tmp/tensorfold-arm64-${HASH}.tar.zst" \
+              "/tmp/tensorfold-arm64-${HASH}.tar.zst.sha256"
+          else
+            gh release create "build-${HASH}" \
+              "/tmp/tensorfold-arm64-${HASH}.tar.zst" \
+              "/tmp/tensorfold-arm64-${HASH}.tar.zst.sha256" \
+              --title "TensorFold sm_121 ARM64 Build ${HASH}" \
+              --notes "Built from TF_REF=${{ steps.meta.outputs.TF_REF }} with IMAGE_HASH=${HASH} (GHCR: ${IMG_GHCR})"
+          fi
